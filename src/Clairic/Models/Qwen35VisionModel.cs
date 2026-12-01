@@ -47,25 +47,40 @@ public sealed class Qwen35VisionModel
     /// <summary>Encodes one image's patches into its merged LLM tokens, [tokens, out_hidden].</summary>
     public float[] Encode(ImagePatches image, Action<int, float[]>? blockOutput = null)
     {
-        var hidden = _config.HiddenSize;
-        var n      = image.Patches;
-        var x      = new float[(long)n * hidden];
-        _patchEmbed.MatMul(image.Pixels, n, x, _patchBias);
-        blockOutput?.Invoke(-2, x);
-
-        AddPositionEmbeddings(x, image);
-        blockOutput?.Invoke(-1, x);
-
-        var (cos, sin) = Rope(image);
+        var x = Embed(image, blockOutput);
         for (int i = 0; i < _blocks.Length; i++)
         {
-            _blocks[i].Forward(x, n, cos, sin);
+            ForwardBlock(i, x, image);
             blockOutput?.Invoke(i, x);
         }
 
-        // Merger: LayerNorm per patch, then each 2×2 block (four consecutive patches) as one row.
+        return Merge(x, image.Patches);
+    }
+
+    /// <summary>Patch embedding plus the interpolated position table, [patches, hidden].</summary>
+    internal float[] Embed(ImagePatches image, Action<int, float[]>? stage = null)
+    {
+        var x = new float[(long)image.Patches * _config.HiddenSize];
+        _patchEmbed.MatMul(image.Pixels, image.Patches, x, _patchBias);
+        stage?.Invoke(-2, x);
+        AddPositionEmbeddings(x, image);
+        stage?.Invoke(-1, x);
+        return x;
+    }
+
+    /// <summary>One ViT block, in place.</summary>
+    internal void ForwardBlock(int index, float[] x, ImagePatches image)
+    {
+        var (cos, sin) = Rope(image);
+        _blocks[index].Forward(x, image.Patches, cos, sin);
+    }
+
+    /// <summary>The merger: LayerNorm per patch, then each 2×2 block (four consecutive patches) as one row.</summary>
+    internal float[] Merge(float[] x, int patches)
+    {
+        var hidden = _config.HiddenSize;
         var unit   = _config.SpatialMergeSize * _config.SpatialMergeSize;
-        var tokens = n / unit;
+        var tokens = patches / unit;
         var normed = new float[x.Length];
         Kernels.LayerNorm(x, normed, _mergerNormWeight, _mergerNormBias, hidden, 1e-6f);
         var wide = hidden * unit;
@@ -76,6 +91,8 @@ public sealed class Qwen35VisionModel
         _fc2.MatMul(h1, tokens, output, _fc2Bias);
         return output;
     }
+
+    public int Depth => _blocks.Length;
 
     /// <summary>(row, column) of patch <paramref name="index"/> in 2×2 merge-block order.</summary>
     private (int Row, int Col) PatchPosition(int index, int gridW)

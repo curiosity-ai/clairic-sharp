@@ -9,7 +9,8 @@ internal static partial class Commands
 {
     private static partial int Extra(string command, Options options) => command switch
     {
-        "validate-text" => ValidateText(options),
+        "validate-text"   => ValidateText(options),
+        "validate-vision" => ValidateVision(options),
         _               => UnknownCommand(command),
     };
 
@@ -86,6 +87,76 @@ internal static partial class Commands
             var cacheCheck = Comparison.Of(last, final.AsSpan((count - 1) * config.Text.HiddenSize, config.Text.HiddenSize));
             Console.WriteLine($"cached decode   {cacheCheck}");
             worst = Math.Max(worst, Math.Max(finalCheck.RelativeL2, cacheCheck.RelativeL2));
+        }
+
+        var passed = worst <= tolerance;
+        Console.WriteLine($"{(passed ? "PASS" : "FAIL")}: worst relative L2 error {worst:E2} (tolerance {tolerance:E0})");
+        return passed ? 0 : 1;
+    }
+
+    /// <summary>Compares the C# image preprocessing and vision tower with validation/dump_vision_reference.py.</summary>
+    private static int ValidateVision(Options options)
+    {
+        var model     = options.Require("model");
+        var folder    = options.Require("reference");
+        var reference = new Reference(folder);
+        var config    = Qwen35Config.Load(model);
+        using var weights = WeightStore.Open(model, FormatOption(options));
+        var vision    = new Qwen35VisionModel(config.Vision, weights);
+        var tolerance = double.Parse(options.Get("tolerance", "1e-3"), System.Globalization.CultureInfo.InvariantCulture);
+        var grid      = reference.Ints("grid_thw");
+        double worst  = 0;
+
+        var image     = Clairic.Imaging.RasterImage.Decode(File.ReadAllBytes(Path.Combine(folder, "image.png")));
+        var processed = new Qwen35ImageProcessor().Process(image);
+        Console.WriteLine($"image {image.Width}x{image.Height} -> grid C# {processed.GridT}x{processed.GridH}x{processed.GridW}, ref {string.Join("x", grid)}");
+        var expectedPixels = reference.Read("pixel_values");
+        if (processed.GridH == grid[1] && processed.GridW == grid[2])
+        {
+            var pixelCheck = Comparison.Of(processed.Pixels, expectedPixels);
+            double maxLevels = pixelCheck.MaxAbs * 127.5;
+            Console.WriteLine($"pixel values    {pixelCheck}  (largest difference {maxLevels:F1} of 255 levels)");
+            worst = Math.Max(worst, pixelCheck.RelativeL2);
+        }
+        else
+        {
+            Console.WriteLine("FAIL: grid differs");
+            worst = double.PositiveInfinity;
+        }
+
+        // The tower is fed the reference pixels, so it is checked independently of the resize.
+        var patches = new ImagePatches { Pixels = expectedPixels, GridT = grid[0], GridH = grid[1], GridW = grid[2], PatchSize = expectedPixels.Length / (grid[0] * grid[1] * grid[2]) };
+        var x = vision.Embed(patches, (stage, value) =>
+        {
+            var name  = stage == -2 ? "patch_embed" : "pos_embed";
+            var check = Comparison.Of(value, reference.Read(name));
+            worst = Math.Max(worst, check.RelativeL2);
+            Console.WriteLine($"{name,-15} {check}");
+        });
+
+        Console.WriteLine("blocks (isolated: reference input → C# block | chained):");
+        var chained = (float[])x.Clone();
+        var input   = reference.Read("pos_embed");
+        for (int i = 0; i < vision.Depth; i++)
+        {
+            if (!reference.Has($"block_{i}")) break;
+            var expected = reference.Read($"block_{i}");
+            var isolated = (float[])input.Clone();
+            vision.ForwardBlock(i, isolated, patches);
+            vision.ForwardBlock(i, chained, patches);
+            var a = Comparison.Of(isolated, expected);
+            var b = Comparison.Of(chained, expected);
+            worst = Math.Max(worst, a.RelativeL2);
+            Console.WriteLine($"  block {i,2}  rel-L2 {a.RelativeL2,10:E2}  max|Δ| {a.MaxAbs,10:E2} | chained rel-L2 {b.RelativeL2,10:E2}  (max|ref| {a.ReferenceMaxAbs:F1})");
+            input = expected;
+        }
+
+        if (reference.Has("merged") && reference.Has($"block_{vision.Depth - 1}"))
+        {
+            var merged = vision.Merge(chained, patches.Patches);
+            var check  = Comparison.Of(merged, reference.Read("merged"));
+            Console.WriteLine($"merged tokens   {check}");
+            worst = Math.Max(worst, check.RelativeL2);
         }
 
         var passed = worst <= tolerance;
