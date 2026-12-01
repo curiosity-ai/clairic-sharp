@@ -11,6 +11,7 @@ internal static partial class Commands
     {
         "validate-text"   => ValidateText(options),
         "validate-vision" => ValidateVision(options),
+        "validate-head"   => ValidateHead(options),
         _               => UnknownCommand(command),
     };
 
@@ -162,5 +163,89 @@ internal static partial class Commands
         var passed = worst <= tolerance;
         Console.WriteLine($"{(passed ? "PASS" : "FAIL")}: worst relative L2 error {worst:E2} (tolerance {tolerance:E0})");
         return passed ? 0 : 1;
+    }
+
+    /// <summary>Runs the C# head on the reference hidden states of validation/dump_runtime_reference.py and compares outputs and decoded answers.</summary>
+    private static int ValidateHead(Options options)
+    {
+        var model     = options.Require("model");
+        var reference = new Reference(options.Require("reference"));
+        var typed     = reference.Manifest.GetProperty("typed");
+        var head      = new Clairic.Head.ClairicHead(model);
+        var hidden    = reference.Read("typed_hidden");
+        var start     = typed.GetProperty("input_start").GetInt32();
+        var length    = typed.GetProperty("input_length").GetInt32();
+        var fields    = typed.GetProperty("fields").EnumerateArray()
+           .Select(f => new Clairic.Head.HeadField(f.GetProperty("kind").GetString()!, f.GetProperty("query").GetInt32(), f.GetProperty("items").EnumerateArray().Select(i => i.GetInt32()).ToArray()))
+           .ToList();
+        var tolerance = double.Parse(options.Get("tolerance", "1e-3"), System.Globalization.CultureInfo.InvariantCulture);
+
+        var watch  = Stopwatch.StartNew();
+        var output = head.Forward(hidden, start, start + length, fields);
+        Console.WriteLine($"head forward: {fields.Count} fields, {length} input tokens, {watch.ElapsedMilliseconds} ms");
+        double worst = 0;
+        foreach (var (name, (values, _)) in output.Tensors.OrderBy(t => t.Key))
+        {
+            if (!reference.Has("head_" + name))
+            {
+                Console.WriteLine($"  {name,-22} (no reference)");
+                continue;
+            }
+
+            var expected = reference.Read("head_" + name);
+            var finite   = Enumerable.Range(0, values.Length).Where(i => float.IsFinite(expected[i]) || float.IsFinite(values[i])).ToArray();
+            var check    = Comparison.Of(finite.Select(i => values[i]).ToArray(), finite.Select(i => expected[i]).ToArray());
+            var infinite = Enumerable.Range(0, values.Length).Count(i => float.IsInfinity(expected[i]) != float.IsInfinity(values[i]));
+            worst = Math.Max(worst, check.RelativeL2 + infinite);
+            Console.WriteLine($"  {name,-22} {check}{(infinite > 0 ? $"  {infinite} infinity mismatches" : "")}");
+        }
+
+        var specs    = typed.GetProperty("specs");
+        var decodeFields = typed.GetProperty("fields").EnumerateArray()
+           .Select(f => new Clairic.Head.DecodeField(f.GetProperty("name").GetString()!, f.GetProperty("kind").GetString()!, (System.Text.Json.Nodes.JsonObject)System.Text.Json.Nodes.JsonNode.Parse(specs.GetProperty(f.GetProperty("name").GetString()!).GetRawText())!))
+           .ToList();
+        var offsets  = typed.GetProperty("offsets").EnumerateArray().Select(o => (o[0].GetInt32(), o[1].GetInt32())).ToList();
+        var decoded  = Clairic.Head.HeadDecoder.Decode(output, decodeFields, typed.GetProperty("text").GetString()!, offsets, hasImages: false);
+        var expectedDecoded = reference.Manifest.GetProperty("decoded");
+        var mismatches = 0;
+        foreach (var (name, prediction) in decoded)
+        {
+            var want = expectedDecoded.GetProperty(name);
+            foreach (var property in want.EnumerateObject())
+            {
+                var mine = prediction[property.Name];
+                var same = CompareJson(mine, property.Value, 2e-3);
+                if (!same) mismatches++;
+                if (!same || property.Name is "value" or "confidence" or "p_null")
+                {
+                    var shown = property.Value.ValueKind == System.Text.Json.JsonValueKind.Array ? "[...]" : property.Value.GetRawText();
+                    var mineShown = mine is System.Text.Json.Nodes.JsonArray ? "[...]" : mine?.ToJsonString() ?? "null";
+                    Console.WriteLine($"  {(same ? "ok  " : "DIFF")} {name}.{property.Name}: C# {mineShown} / ref {shown}");
+                }
+            }
+        }
+
+        var passed = worst <= tolerance && mismatches == 0;
+        Console.WriteLine($"{(passed ? "PASS" : "FAIL")}: worst relative L2 error {worst:E2}, {mismatches} decoded mismatches");
+        return passed ? 0 : 1;
+    }
+
+    private static bool CompareJson(System.Text.Json.Nodes.JsonNode? mine, System.Text.Json.JsonElement expected, double tolerance)
+    {
+        switch (expected.ValueKind)
+        {
+            case System.Text.Json.JsonValueKind.Null: return mine is null;
+            case System.Text.Json.JsonValueKind.Number:
+                if (mine is not System.Text.Json.Nodes.JsonValue value) return false;
+                var a = value.GetValue<object>() switch { long l => l, int i => i, double d => d, float f => f, decimal m => (double)m, var o => double.Parse(o.ToString()!, System.Globalization.CultureInfo.InvariantCulture) };
+                var b = expected.GetDouble();
+                var isInt = expected.GetRawText().All(c => char.IsDigit(c) || c == '-');
+                if (isInt != (value.GetValue<object>() is long or int)) return false;
+                return Math.Abs(a - b) <= tolerance * Math.Max(1, Math.Abs(b));
+            case System.Text.Json.JsonValueKind.Array:
+                if (mine is not System.Text.Json.Nodes.JsonArray array || array.Count != expected.GetArrayLength()) return false;
+                return expected.EnumerateArray().Select((e, i) => CompareJson(array[i], e, tolerance)).All(x => x);
+            default: return mine?.ToJsonString() == expected.GetRawText();
+        }
     }
 }

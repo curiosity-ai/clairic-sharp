@@ -53,6 +53,26 @@ def jsonable(value):
     return value
 
 
+def backbone(model, weights, ids):
+    """Final-norm hidden states of the text backbone, built one layer at a time (as dump_text_reference.py)."""
+    from transformers import AutoConfig
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5RMSNorm, Qwen3_5TextRotaryEmbedding
+
+    config = AutoConfig.from_pretrained(model).text_config
+    config._attn_implementation = "sdpa"
+    hidden = weights.get("model.language_model.embed_tokens.weight")[torch.tensor(ids)].unsqueeze(0)
+    rotary = Qwen3_5TextRotaryEmbedding(config)
+    position_embeddings = rotary(hidden, torch.arange(len(ids)).view(1, 1, -1).expand(3, 1, -1))
+    for index in range(config.num_hidden_layers):
+        layer = Qwen3_5DecoderLayer(config, index).float().eval()
+        weights.load_module(layer, f"model.language_model.layers.{index}.")
+        hidden = layer(hidden, position_embeddings=position_embeddings, attention_mask=None)
+        hidden = hidden[0] if isinstance(hidden, tuple) else hidden
+        print(f"layer {index}", file=sys.stderr)
+    norm = weights.load_module(Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps), "model.language_model.norm.")
+    return norm(hidden)[0]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("model")
@@ -60,6 +80,7 @@ def main():
     parser.add_argument("out")
     parser.add_argument("--request", default=None)
     parser.add_argument("--no-backbone", action="store_true")
+    parser.add_argument("--reuse-hidden", action="store_true", help="read typed_hidden.f32 from a previous run")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
     sys.path.insert(0, args.runtime)
@@ -101,33 +122,28 @@ def main():
 
     if item is not None and not args.no_backbone:
         from dump_text_reference import Weights, save
-        from transformers import AutoConfig
-        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5RMSNorm, Qwen3_5TextRotaryEmbedding
-
-        config = AutoConfig.from_pretrained(args.model).text_config
-        config._attn_implementation = "sdpa"
         weights = Weights(args.model)
-        ids = list(item.input_ids)
-        hidden = weights.get("model.language_model.embed_tokens.weight")[torch.tensor(ids)].unsqueeze(0)
-        rotary = Qwen3_5TextRotaryEmbedding(config)
-        position_embeddings = rotary(hidden, torch.arange(len(ids)).view(1, 1, -1).expand(3, 1, -1))
-        for index in range(config.num_hidden_layers):
-            layer = Qwen3_5DecoderLayer(config, index).float().eval()
-            weights.load_module(layer, f"model.language_model.layers.{index}.")
-            hidden = layer(hidden, position_embeddings=position_embeddings, attention_mask=None)
-            hidden = hidden[0] if isinstance(hidden, tuple) else hidden
-            print(f"layer {index}", file=sys.stderr)
-        norm = weights.load_module(Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps), "model.language_model.norm.")
-        states = norm(hidden)[0]
-        save(args.out, manifest, "typed_hidden", states)
+        hidden_path = os.path.join(args.out, "typed_hidden.f32")
+        if args.reuse_hidden and os.path.exists(hidden_path):
+            import numpy as np
+            states = torch.from_numpy(np.fromfile(hidden_path, dtype="<f4").reshape(len(item.input_ids), -1).copy())
+            manifest["tensors"]["typed_hidden"] = list(states.shape)
+        else:
+            states = backbone(args.model, weights, list(item.input_ids))
+            save(args.out, manifest, "typed_hidden", states)
 
         head = load_head(__import__("pathlib").Path(args.model))
-        start, length, kinds, queries, items = cm.parse_prediction_layout(cm.prediction_layout(item), len(ids))
+        start, length, kinds, queries, items = cm.parse_prediction_layout(cm.prediction_layout(item), len(item.input_ids))
         views = cm.prediction_views(kinds, queries, items)
         output = head.forward_states(states, start, start + length, views)
         for name, value in output.items():
             if isinstance(value, torch.Tensor):
                 save(args.out, manifest, "head_" + name, value)
+        from clairic_runtime.readout import read_record
+        output = read_record(head, states, item, weights.get("lm_head.weight"))
+        for name in ("slot_ids", "slot_log_probs"):
+            if name in output:
+                save(args.out, manifest, "head_" + name, output[name].float())
         values = cm.expand_output(cm.compact_output(output).cpu(), item, bins=head.bins.out_features,
                                   estimate_lexical=head.estimate_lexical, span_trim=head.span_trim,
                                   number_groups=head.number_groups, number_pointer=head.number_pointer)
