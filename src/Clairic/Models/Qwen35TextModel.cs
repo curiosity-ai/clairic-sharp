@@ -212,23 +212,43 @@ public sealed class Qwen35TextModel
     public float[] Forward(float[] embeddings, int count, PositionIds positions, TextModelCache cache, Action<int, float[]>? layerOutput = null)
     {
         if (positions.Count != count) throw new ArgumentException("One position per token is required", nameof(positions));
+        return Run(embeddings, count, positions, [new Segment(cache, 0, count)], layerOutput);
+    }
+
+    /// <summary>
+    /// One token for each of several sequences at once (batched decoding): row i of <paramref name="embeddings"/>
+    /// continues <paramref name="caches"/>[i] at <paramref name="positions"/> row i. The linear layers run as one
+    /// matrix product over all rows; attention and the delta rule run per sequence.
+    /// </summary>
+    public float[] ForwardBatch(float[] embeddings, PositionIds positions, IReadOnlyList<TextModelCache> caches)
+    {
+        if (positions.Count != caches.Count) throw new ArgumentException("One position per sequence is required", nameof(positions));
+        var segments = caches.Select((cache, row) => new Segment(cache, row, 1)).ToArray();
+        return Run(embeddings, caches.Count, positions, segments, null);
+    }
+
+    private float[] Run(float[] embeddings, int rows, PositionIds positions, Segment[] segments, Action<int, float[]>? layerOutput)
+    {
         var x    = embeddings;
         var rope = Rope(positions);
         for (int i = 0; i < _layers.Length; i++)
         {
-            x = _layers[i].Forward(x, count, rope, cache.Layers[i]);
+            x = _layers[i].Forward(x, rows, rope, segments, i);
             layerOutput?.Invoke(i, x);
         }
 
-        cache.Length += count;
+        foreach (var segment in segments) segment.Cache.Length += segment.Count;
         var output = new float[x.Length];
-        Kernels.RmsNorm(x, output, _finalNorm, Config.HiddenSize, Config.RmsNormEps, offsetOne: true);
+        ParallelFor.Run(rows, r => Kernels.RmsNorm(x.AsSpan((long)r * Config.HiddenSize, Config.HiddenSize), output.AsSpan((long)r * Config.HiddenSize, Config.HiddenSize), _finalNorm, Config.HiddenSize, Config.RmsNormEps, offsetOne: true));
         return output;
     }
 
     /// <summary>One layer on its own (for layer-by-layer validation).</summary>
     public float[] ForwardLayer(int layer, float[] input, int count, PositionIds positions, TextModelCache cache)
-        => _layers[layer].Forward(input, count, Rope(positions), cache.Layers[layer]);
+        => _layers[layer].Forward(input, count, Rope(positions), [new Segment(cache, 0, count)], layer);
+
+    /// <summary>Rows [First, First + Count) of a batch belong to one sequence and continue its cache.</summary>
+    private readonly record struct Segment(TextModelCache Cache, int First, int Count);
 
     /// <summary>Logits of the given rows of final hidden states, [rows, vocab].</summary>
     public float[] Logits(ReadOnlySpan<float> hidden, int rows)
@@ -320,14 +340,14 @@ public sealed class Qwen35TextModel
             }
         }
 
-        public float[] Forward(float[] x, int count, (float[] Cos, float[] Sin) rope, LayerCache cache)
+        public float[] Forward(float[] x, int count, (float[] Cos, float[] Sin) rope, Segment[] segments, int layer)
         {
             var hidden = _config.HiddenSize;
             var normed = new float[x.Length];
             Kernels.RmsNorm(x, normed, _inputNorm, hidden, _config.RmsNormEps, offsetOne: true);
             var mixed = _full
-                ? Attention(normed, count, rope, (AttentionCache)cache)
-                : DeltaNet(normed, count, (RecurrentCache)cache);
+                ? Attention(normed, count, rope, segments, layer)
+                : DeltaNet(normed, count, segments, layer);
 
             var residual = new float[x.Length];
             for (long i = 0; i < x.Length; i++) residual[i] = x[i] + mixed[i];
@@ -356,7 +376,7 @@ public sealed class Qwen35TextModel
             return output;
         }
 
-        private float[] Attention(float[] x, int count, (float[] Cos, float[] Sin) rope, AttentionCache cache)
+        private float[] Attention(float[] x, int count, (float[] Cos, float[] Sin) rope, Segment[] segments, int layer)
         {
             var heads   = _config.NumAttentionHeads;
             var kvHeads = _config.NumKeyValueHeads;
@@ -393,19 +413,34 @@ public sealed class Qwen35TextModel
                 }
             }
 
-            var past = cache.Length;
-            cache.Append(k, v, count);
+            // Each sequence appends its rows to its own cache, then each row attends to its sequence's past and itself.
+            var past = new int[count];
+            var owner = new AttentionCache[count];
+            foreach (var segment in segments)
+            {
+                var cache = (AttentionCache)segment.Cache.Layers[layer];
+                var start = (long)segment.First * kvHeads * dim;
+                var size  = segment.Count * kvHeads * dim;
+                for (int r = 0; r < segment.Count; r++)
+                {
+                    past[segment.First + r]  = cache.Length + r;
+                    owner[segment.First + r] = cache;
+                }
+
+                cache.Append(k.AsSpan(start, size), v.AsSpan(start, size), segment.Count);
+            }
+
             var output = new float[(long)count * heads * dim];
             var scale  = 1f / MathF.Sqrt(dim);
             var group  = heads / kvHeads;
-            var total  = cache.Length;
 
             ParallelFor.Run(count * heads, job =>
             {
                 var t       = job / heads;
                 var h       = job % heads;
+                var cache   = owner[t];
                 var kvh     = h / group;
-                var visible = past + t + 1;
+                var visible = past[t] + 1;
                 var scores  = new float[visible];
                 unsafe
                 {
@@ -449,7 +484,7 @@ public sealed class Qwen35TextModel
             }
         }
 
-        private float[] DeltaNet(float[] x, int count, RecurrentCache cache)
+        private float[] DeltaNet(float[] x, int count, Segment[] segments, int layer)
         {
             var kHeads   = _config.LinearKeyHeads;
             var vHeads   = _config.LinearValueHeads;
@@ -469,57 +504,64 @@ public sealed class Qwen35TextModel
             _b!.MatMul(x, count, b);
             _a!.MatMul(x, count, a);
 
-            // Causal depthwise conv over time (state holds the previous inputs), then SiLU.
-            var conv  = new float[qkv.Length];
-            var state = cache.Conv;
-            var w     = _conv!;
-            ParallelFor.Run((channels + 255) / 256, block =>
+            var conv   = new float[qkv.Length];
+            var core   = new float[(long)count * vHeads * vDim];
+            var w      = _conv!;
+            var aLog   = _aLog!;
+            var dtBias = _dtBias!;
+            var ratio  = vHeads / kHeads;
+            var qScale = 1f / MathF.Sqrt(kDim);
+
+            // Causal depthwise conv over time (each sequence's state holds its previous inputs), then SiLU.
+            var blocks = (channels + 255) / 256;
+            ParallelFor.Run(segments.Length * blocks, job =>
             {
-                var end = Math.Min(channels, (block + 1) * 256);
+                var segment = segments[job / blocks];
+                var block   = job % blocks;
+                var state   = ((RecurrentCache)segment.Cache.Layers[layer]).Conv;
+                var first   = segment.First;
+                var n       = segment.Count;
+                var end     = Math.Min(channels, (block + 1) * 256);
                 Span<float> window = stackalloc float[history + 1];
                 for (int c = block * 256; c < end; c++)
                 {
-                    for (int t = 0; t < count; t++)
+                    for (int t = 0; t < n; t++)
                     {
                         float sum = 0;
                         for (int j = 0; j < kernel; j++)
                         {
                             var source = t - history + j;
-                            var value  = source >= 0 ? qkv[(long)source * channels + c] : state[c * history + history + source];
+                            var value  = source >= 0 ? qkv[(long)(first + source) * channels + c] : state[c * history + history + source];
                             sum += w[c * kernel + j] * value;
                         }
 
-                        conv[(long)t * channels + c] = Kernels.Silu(sum);
+                        conv[(long)(first + t) * channels + c] = Kernels.Silu(sum);
                     }
 
                     // New state: the last `history` inputs of (old state ++ these inputs).
                     for (int j = 0; j < history; j++) window[j] = state[c * history + j];
                     for (int j = 0; j < history; j++)
                     {
-                        var source = count - history + j;
-                        state[c * history + j] = source >= 0 ? qkv[(long)source * channels + c] : window[history + source];
+                        var source = n - history + j;
+                        state[c * history + j] = source >= 0 ? qkv[(long)(first + source) * channels + c] : window[history + source];
                     }
                 }
             });
 
-            var core   = new float[(long)count * vHeads * vDim];
-            var aLog   = _aLog!;
-            var dtBias = _dtBias!;
-            var s      = cache.State;
-            var ratio  = vHeads / kHeads;
-            var qScale = 1f / MathF.Sqrt(kDim);
-
-            ParallelFor.Run(vHeads, h =>
+            ParallelFor.Run(segments.Length * vHeads, job =>
             {
-                var kh    = h / ratio;
-                var S     = s.AsSpan(h * kDim * vDim, kDim * vDim);
-                var q     = new float[kDim];
-                var k     = new float[kDim];
-                var kv    = new float[vDim];
-                var delta = new float[vDim];
+                var segment = segments[job / vHeads];
+                var h       = job % vHeads;
+                var kh      = h / ratio;
+                var S       = ((RecurrentCache)segment.Cache.Layers[layer]).State.AsSpan(h * kDim * vDim, kDim * vDim);
+                var q       = new float[kDim];
+                var k       = new float[kDim];
+                var kv      = new float[vDim];
+                var delta   = new float[vDim];
                 var decayRate = -MathF.Exp(aLog[h]);
-                for (int t = 0; t < count; t++)
+                for (int step = 0; step < segment.Count; step++)
                 {
+                    var t   = segment.First + step;
                     var row = conv.AsSpan((long)t * channels, channels);
                     row.Slice(kh * kDim, kDim).CopyTo(q);
                     row.Slice(keyWidth + kh * kDim, kDim).CopyTo(k);

@@ -12,6 +12,8 @@ internal static partial class Commands
         "validate-text"   => ValidateText(options),
         "validate-vision" => ValidateVision(options),
         "validate-head"   => ValidateHead(options),
+        "validate-prompts" => ValidatePrompts(options),
+        "predict"         => Predict(options),
         _               => UnknownCommand(command),
     };
 
@@ -247,5 +249,68 @@ internal static partial class Commands
                 return expected.EnumerateArray().Select((e, i) => CompareJson(array[i], e, tolerance)).All(x => x);
             default: return mine?.ToJsonString() == expected.GetRawText();
         }
+    }
+
+    /// <summary>Encodes the reference request with the C# runtime and compares every prompt with the Python runtime's.</summary>
+    private static int ValidatePrompts(Options options)
+    {
+        var model     = options.Require("model");
+        var reference = new Reference(options.Require("reference"));
+        using var runtime = new Clairic.Runtime.ClairicRuntime(model, FormatOption(options));
+        var request   = (System.Text.Json.Nodes.JsonObject)System.Text.Json.Nodes.JsonNode.Parse(reference.Manifest.GetProperty("request").GetRawText())!;
+        var plan      = runtime.Encode(request);
+        var failures  = 0;
+        var expected  = reference.Manifest.GetProperty("ar_tasks").EnumerateArray().Select(t => (t[0].GetString()!, t[1].EnumerateArray().Select(i => i.GetInt32()).ToArray())).ToList();
+        Console.WriteLine($"AR prompts: C# {plan.Prompts.Count}, reference {expected.Count}");
+        foreach (var (name, ids) in expected)
+        {
+            if (!plan.Prompts.TryGetValue(name, out var mine))
+            {
+                Console.WriteLine($"  MISSING {name}");
+                failures++;
+                continue;
+            }
+
+            if (!mine.SequenceEqual(ids))
+            {
+                var at = Enumerable.Range(0, Math.Min(mine.Length, ids.Length)).FirstOrDefault(i => mine[i] != ids[i], Math.Min(mine.Length, ids.Length));
+                Console.WriteLine($"  DIFF {name}: lengths {mine.Length}/{ids.Length}, first difference at {at}: C# '{runtime.Tokenizer.Decode(mine.Skip(at).Take(12))}' / ref '{runtime.Tokenizer.Decode(ids.Skip(at).Take(12))}'");
+                failures++;
+            }
+        }
+
+        foreach (var name in plan.Prompts.Keys.Except(expected.Select(e => e.Item1))) { Console.WriteLine($"  EXTRA {name}"); failures++; }
+        Console.WriteLine($"  {expected.Count - failures} of {expected.Count} AR prompts identical");
+
+        if (reference.Manifest.TryGetProperty("typed", out var typed))
+        {
+            var ids  = typed.GetProperty("ids").EnumerateArray().Select(i => i.GetInt32()).ToArray();
+            var mine = plan.Typed?.Ids ?? [];
+            var same = mine.SequenceEqual(ids);
+            var fieldsSame = plan.Typed is not null && typed.GetProperty("fields").EnumerateArray().Select(f => (f.GetProperty("name").GetString(), f.GetProperty("kind").GetString(), f.GetProperty("query").GetInt32()))
+                .SequenceEqual(plan.Typed.Fields.Select(f => ((string?)f.Name, (string?)f.Kind, f.Query)));
+            var slotsSame = plan.Typed is not null && typed.GetProperty("fields").EnumerateArray().Select(f => string.Join(',', f.GetProperty("answer_slots").EnumerateArray().Select(i => i.GetInt32())))
+                .SequenceEqual(plan.Typed.Fields.Select(f => string.Join(',', f.AnswerSlots)));
+            Console.WriteLine($"typed record: ids {(same ? "identical" : "DIFFER")} ({mine.Length}/{ids.Length} tokens), field layout {(fieldsSame ? "identical" : "DIFFERS")}, answer slots {(slotsSame ? "identical" : "DIFFER")}");
+            if (!same || !fieldsSame || !slotsSame) failures++;
+        }
+
+        Console.WriteLine(failures == 0 ? "PASS" : "FAIL");
+        return failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>Answers a request JSON file (or stdin) and prints the response.</summary>
+    private static int Predict(Options options)
+    {
+        var model = options.Require("model");
+        var input = options.Positional.FirstOrDefault() ?? options.TryGet("request");
+        var json  = input is null or "-" ? Console.In.ReadToEnd() : File.ReadAllText(input);
+        using var runtime = new Clairic.Runtime.ClairicRuntime(model, FormatOption(options));
+        if (!options.Has("quiet")) runtime.Log = message => Console.Error.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
+        runtime.Generator.MaxBatch = options.GetInt("batch", runtime.Generator.MaxBatch);
+        var response = runtime.Predict((System.Text.Json.Nodes.JsonObject)System.Text.Json.Nodes.JsonNode.Parse(json)!);
+        var text = Clairic.Runtime.PyJson.Dumps(response);
+        Console.WriteLine(options.Has("compact") ? text : System.Text.Json.Nodes.JsonNode.Parse(text)!.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
+        return 0;
     }
 }
