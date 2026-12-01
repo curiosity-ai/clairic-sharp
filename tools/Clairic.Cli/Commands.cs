@@ -11,8 +11,13 @@ internal static partial class Commands
 
           download [--dir <folder>] [--repo <id>] [--revision <rev>] [--all]
               Download the model files (resumable, SHA-256 verified).
-          quantize --model <folder> [--format q8_0|q4_0] [--out <file>]
-              Write a quantized copy of the backbone (model.q8_0.safetensors).
+          quantize --model <folder> [--format q8_0|q4_0] [--uniform] [--out <file>]
+              Write a quantized copy of the weights (model.q8_0.safetensors). q4_0 keeps the sensitive
+              layers in 8 bits; --uniform makes every weight 4-bit.
+          predict --model <folder> [--format q8_0|q4_0|bf16] <request.json | ->
+              Answer a request and print the response.
+          validate-text|validate-vision|validate-head|validate-typed|validate-prompts|validate-grammar ...
+              Compare with reference activations (see validation/README.md).
         """;
 
     public static async Task<int> RunAsync(string[] args)
@@ -66,7 +71,7 @@ internal static partial class Commands
         var format = WeightStore.ParseFormat(options.Get("format", "q8_0"));
         var output = options.Get("out", Path.Combine(model, string.Format(WeightStore.QuantizedFileName, WeightStore.FormatName(format))));
         var watch  = Stopwatch.StartNew();
-        WeightQuantizer.Quantize(model, output, format, message => Console.WriteLine($"[{watch.Elapsed:mm\\:ss}] {message}"));
+        WeightQuantizer.Quantize(model, output, format, message => Console.WriteLine($"[{watch.Elapsed:mm\\:ss}] {message}"), options.Has("uniform"));
         Console.WriteLine($"Wrote {output} ({new FileInfo(output).Length / 1048576.0:F0} MiB) in {watch.Elapsed:mm\\:ss}");
         return 0;
     }
@@ -79,6 +84,9 @@ internal sealed class Options
 
     public IReadOnlyList<string> Positional => _positional;
 
+    /// <summary>Options that never take a value.</summary>
+    private static readonly HashSet<string> Flags = ["all", "compact", "quiet", "uniform"];
+
     public static Options Parse(IEnumerable<string> args)
     {
         var result = new Options();
@@ -90,7 +98,7 @@ internal sealed class Options
                 var name = list[i][2..];
                 var eq   = name.IndexOf('=');
                 if (eq >= 0) result._values[name[..eq]] = name[(eq + 1)..];
-                else if (i + 1 < list.Count && !list[i + 1].StartsWith("--", StringComparison.Ordinal)) result._values[name] = list[++i];
+                else if (!Flags.Contains(name) && i + 1 < list.Count && !list[i + 1].StartsWith("--", StringComparison.Ordinal)) result._values[name] = list[++i];
                 else result._values[name] = "true";
             }
             else

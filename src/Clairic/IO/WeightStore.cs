@@ -164,15 +164,31 @@ public static unsafe class WeightQuantizer
         return name.EndsWith(".weight", StringComparison.Ordinal) && tensor.Shape[1] >= QuantizedMatrix.BlockSize;
     }
 
+    /// <summary>
+    /// The format a tensor gets under a quantization target. <c>Q8_0</c> quantizes every eligible weight to 8 bits.
+    /// <c>Q4_0</c> puts the backbone's MLP projections — about 60% of the parameters — in 4 bits and keeps the
+    /// embeddings, the LM head, the attention and Gated DeltaNet projections and the vision tower in 8 bits (the
+    /// layers a 4-bit rounding error hurts most); with <paramref name="uniform"/> every weight is 4-bit.
+    /// </summary>
+    public static WeightFormat FormatFor(string name, WeightFormat target, bool uniform)
+    {
+        if (target != WeightFormat.Q4_0 || uniform) return target;
+        var mlp = name.StartsWith("model.language_model.layers.", StringComparison.Ordinal)
+               && (name.EndsWith(".mlp.gate_proj.weight", StringComparison.Ordinal)
+                || name.EndsWith(".mlp.up_proj.weight", StringComparison.Ordinal)
+                || name.EndsWith(".mlp.down_proj.weight", StringComparison.Ordinal));
+        return mlp ? WeightFormat.Q4_0 : WeightFormat.Q8_0;
+    }
+
     /// <summary>Quantizes <paramref name="sourceDirectory"/>'s checkpoint into <paramref name="outputPath"/>.</summary>
-    public static void Quantize(string sourceDirectory, string outputPath, WeightFormat format, Action<string>? progress = null)
+    public static void Quantize(string sourceDirectory, string outputPath, WeightFormat format, Action<string>? progress = null, bool uniform = false)
     {
         if (format is not (WeightFormat.Q8_0 or WeightFormat.Q4_0)) throw new ArgumentException("Quantize to q8_0 or q4_0", nameof(format));
 
         using var source = SafeTensorsCollection.OpenModel(sourceDirectory);
         var names    = source.Names.Where(n => !n.StartsWith("mtp.", StringComparison.Ordinal)).OrderBy(n => n, StringComparer.Ordinal).ToList();
         var entries  = new List<(string Name, string DType, long[] Shape, long Bytes, bool Quantized)>();
-        var metadata = new Dictionary<string, string> { ["format"] = "clairic-quantized", ["quantization"] = WeightStore.FormatName(format) };
+        var metadata = new Dictionary<string, string> { ["format"] = "clairic-quantized", ["quantization"] = WeightStore.FormatName(format) + (uniform ? "-uniform" : "") };
 
         foreach (var name in names)
         {
@@ -181,9 +197,10 @@ public static unsafe class WeightQuantizer
             {
                 var rows     = (int)tensor.Shape[0];
                 var cols     = (int)tensor.Shape[1];
-                var rowBytes = QuantizedMatrix.RowBytes(format, cols);
+                var chosen   = FormatFor(name, format, uniform);
+                var rowBytes = QuantizedMatrix.RowBytes(chosen, cols);
                 entries.Add((name, "U8", [rows, rowBytes], rowBytes * rows, true));
-                metadata[name] = $"{WeightStore.FormatName(format)}:{rows}:{cols}";
+                metadata[name] = $"{WeightStore.FormatName(chosen)}:{rows}:{cols}";
             }
             else
             {
@@ -219,6 +236,7 @@ public static unsafe class WeightQuantizer
                 var tensor = source[entry.Name];
                 if (entry.Quantized)
                 {
+                    var chosen = FormatFor(entry.Name, format, uniform);
                     var rows   = (int)tensor.Shape[0];
                     var cols   = (int)tensor.Shape[1];
                     const int chunk = 1024;
@@ -227,7 +245,7 @@ public static unsafe class WeightQuantizer
                     {
                         var n = Math.Min(chunk, rows - r);
                         ReadRows(tensor, r, n, cols, floats);
-                        output.Write(QuantizedMatrix.Quantize(format, floats.AsSpan(0, n * cols), n, cols));
+                        output.Write(QuantizedMatrix.Quantize(chosen, floats.AsSpan(0, n * cols), n, cols));
                     }
                 }
                 else

@@ -11,7 +11,7 @@ namespace Clairic.Numerics;
 /// <list type="bullet">
 /// <item><c>Q8_0</c>: 32 signed bytes, <c>w = d · q</c>, <c>d = max|w| / 127</c>.</item>
 /// <item><c>Q4_0</c>: 16 bytes; byte <c>i</c> holds value <c>i</c> in its low nibble and value <c>i + 16</c> in its
-/// high nibble, <c>w = d · (q − 8)</c>, <c>d = −w_maxabs / 8</c> with the sign of the largest-magnitude weight.</item>
+/// high nibble, <c>w = d · (q − 8)</c>; <c>d</c> is fitted to minimize the block's squared error.</item>
 /// </list>
 /// A row whose length is not a multiple of 32 is padded with zeros to a whole block.
 /// </summary>
@@ -100,6 +100,11 @@ public sealed unsafe class QuantizedMatrix : WeightMatrix
         for (int i = 0; i < BlockSize; i++) q[i] = (sbyte)Math.Clamp((int)MathF.Round(block[i] * id), -127, 127);
     }
 
+    /// <summary>
+    /// 4-bit block quantization with a least-squares scale: the naive <c>d = −max/8</c> is one of 19 candidate
+    /// reciprocal scales around it (ggml's <c>make_qx_quants</c> search); for each the levels are rounded and the
+    /// scale refit as Σxq/Σq², and the candidate with the smallest squared error is kept.
+    /// </summary>
     private static void QuantizeQ4(ReadOnlySpan<float> block, byte* output)
     {
         float amax = 0, max = 0;
@@ -112,16 +117,44 @@ public sealed unsafe class QuantizedMatrix : WeightMatrix
             }
         }
 
-        var d  = max / -8f;
-        var id = d != 0 ? 1f / d : 0f;
-        *(Half*)output = (Half)d;
-        var q = output + 2;
-        for (int i = 0; i < BlockSize / 2; i++)
+        Span<int> levels = stackalloc int[BlockSize];
+        Span<int> best   = stackalloc int[BlockSize];
+        float bestScale  = 0;
+        if (amax > 0)
         {
-            var low  = Math.Min(15, (int)(block[i] * id + 8.5f));
-            var high = Math.Min(15, (int)(block[i + 16] * id + 8.5f));
-            q[i] = (byte)(low | (high << 4));
+            var bestError = double.PositiveInfinity;
+            for (int step = -9; step <= 9; step++)
+            {
+                var inverse = -(8f + 0.1f * step) / max;
+                double xq = 0, qq = 0;
+                for (int i = 0; i < BlockSize; i++)
+                {
+                    levels[i] = Math.Clamp((int)MathF.Round(block[i] * inverse), -8, 7);
+                    xq += block[i] * levels[i];
+                    qq += levels[i] * levels[i];
+                }
+
+                if (qq == 0) continue;
+                var scale = (float)(float)(Half)(xq / qq);
+                double error = 0;
+                for (int i = 0; i < BlockSize; i++)
+                {
+                    var diff = block[i] - scale * levels[i];
+                    error += diff * diff;
+                }
+
+                if (error < bestError)
+                {
+                    bestError = error;
+                    bestScale = scale;
+                    levels.CopyTo(best);
+                }
+            }
         }
+
+        *(Half*)output = (Half)bestScale;
+        var q = output + 2;
+        for (int i = 0; i < BlockSize / 2; i++) q[i] = (byte)((best[i] + 8) | ((best[i + 16] + 8) << 4));
     }
 
     public override void Dequantize(int first, int count, float* destination)

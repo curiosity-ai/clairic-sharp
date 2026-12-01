@@ -59,7 +59,7 @@ public sealed class Qwen35ImageProcessor
     {
         var factor        = PatchSize * MergeSize;
         var (h, w)        = SmartResize(image.Height, image.Width, factor, MinPixels, MaxPixels);
-        var resized       = Resample.Bicubic(image, w, h);
+        var resized       = Resample.Bicubic(image, w, h, Resample.Precision.Torchvision);
         var gridH         = h / PatchSize;
         var gridW         = w / PatchSize;
         var p             = PatchSize;

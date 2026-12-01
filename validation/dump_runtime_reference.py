@@ -53,16 +53,36 @@ def jsonable(value):
     return value
 
 
-def backbone(model, weights, ids):
-    """Final-norm hidden states of the text backbone, built one layer at a time (as dump_text_reference.py)."""
-    from transformers import AutoConfig
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5RMSNorm, Qwen3_5TextRotaryEmbedding
+def backbone(model, weights, ids, media=None):
+    """Final-norm hidden states of the text backbone, built one layer at a time (as dump_text_reference.py).
 
-    config = AutoConfig.from_pretrained(model).text_config
+    With media, the image features of Transformers' vision tower replace the image tokens' embeddings and the rotary
+    positions come from Qwen3_5Model.get_rope_index, as Qwen3_5Model.forward does."""
+    import types
+    from transformers import AutoConfig
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5Model, Qwen3_5RMSNorm, Qwen3_5TextRotaryEmbedding, Qwen3_5VisionModel
+
+    full = AutoConfig.from_pretrained(model)
+    config = full.text_config
     config._attn_implementation = "sdpa"
-    hidden = weights.get("model.language_model.embed_tokens.weight")[torch.tensor(ids)].unsqueeze(0)
+    input_ids = torch.tensor(ids)
+    hidden = weights.get("model.language_model.embed_tokens.weight")[input_ids].unsqueeze(0)
+    positions = torch.arange(len(ids)).view(1, 1, -1).expand(3, 1, -1)
+    if media:
+        vision_config = full.vision_config
+        vision_config._attn_implementation = "sdpa"
+        vision = Qwen3_5VisionModel(vision_config).float().eval()
+        vision.load_state_dict({key: weights.get("model.visual." + key) for key in vision.state_dict()}, strict=True)
+        grid = media["image_grid_thw"]
+        features = vision(media["pixel_values"].float(), grid_thw=grid).pooler_output
+        mask = input_ids == full.image_token_id
+        hidden[0, mask] = features
+        fake = types.SimpleNamespace(config=full)
+        fake.get_vision_position_ids = lambda *a, **k: Qwen3_5Model.get_vision_position_ids(fake, *a, **k)
+        positions, _ = Qwen3_5Model.get_rope_index(fake, input_ids[None], mm_token_type_ids=mask.long()[None], image_grid_thw=grid)
+        del vision
     rotary = Qwen3_5TextRotaryEmbedding(config)
-    position_embeddings = rotary(hidden, torch.arange(len(ids)).view(1, 1, -1).expand(3, 1, -1))
+    position_embeddings = rotary(hidden, positions)
     for index in range(config.num_hidden_layers):
         layer = Qwen3_5DecoderLayer(config, index).float().eval()
         weights.load_module(layer, f"model.language_model.layers.{index}.")
@@ -97,7 +117,15 @@ def main():
     request = json.load(open(args.request)) if args.request else DEFAULT_REQUEST
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     runtime = object.__new__(ClairicFlashModel)
-    runtime.tokenizer, runtime.processor = tokenizer, None
+    processor = None
+    if request.get("images"):
+        from transformers import AutoProcessor
+        processor = AutoProcessor.from_pretrained(args.model)
+        processor.tokenizer = tokenizer
+        cm.configure_image_processor(processor, 1600000)
+        if getattr(processor, "image_token_id", None) is None:
+            processor.image_token_id = tokenizer.convert_tokens_to_ids(processor.image_token)
+    runtime.tokenizer, runtime.processor = tokenizer, processor
     runtime.settings = RuntimeSettings(model_path=args.model, version="1", model_id="clairic-flash", max_length=65273, max_concurrency=1)
     runtime._image_cache = ImageCache()
     record, forecasts, tasks, item, eos = runtime._encode_request(PredictRequest.model_validate(request))
@@ -109,6 +137,9 @@ def main():
         "forecasts": forecasts,
         "tensors": {},
     }
+    if record.get("_original_images"):
+        from PIL import Image
+        manifest["image_sizes"] = [list(image.size) for image in record["_original_images"]]
     if item is not None:
         manifest["typed"] = {
             "ids": list(item.input_ids),
@@ -129,7 +160,7 @@ def main():
             states = torch.from_numpy(np.fromfile(hidden_path, dtype="<f4").reshape(len(item.input_ids), -1).copy())
             manifest["tensors"]["typed_hidden"] = list(states.shape)
         else:
-            states = backbone(args.model, weights, list(item.input_ids))
+            states = backbone(args.model, weights, list(item.input_ids), item.media)
             save(args.out, manifest, "typed_hidden", states)
 
         head = load_head(__import__("pathlib").Path(args.model))

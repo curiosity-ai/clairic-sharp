@@ -15,6 +15,7 @@ internal static partial class Commands
         "validate-prompts" => ValidatePrompts(options),
         "predict"         => Predict(options),
         "validate-grammar" => ValidateGrammar(options),
+        "validate-typed"  => ValidateTyped(options),
         _               => UnknownCommand(command),
     };
 
@@ -385,5 +386,80 @@ internal static partial class Commands
 
         Console.WriteLine($"{(failures == 0 ? "PASS" : "FAIL")}: {steps - failures} of {steps} token masks identical to xgrammar");
         return failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>
+    /// Runs the whole typed pipeline in C# from the reference request (images included: decode, resize, vision tower,
+    /// feature scatter, 3-D rotary positions, backbone, head, decoding) and compares hidden states and answers.
+    /// </summary>
+    private static int ValidateTyped(Options options)
+    {
+        var model     = options.Require("model");
+        var reference = new Reference(options.Require("reference"));
+        using var runtime = new Clairic.Runtime.ClairicRuntime(model, FormatOption(options));
+        var request   = (System.Text.Json.Nodes.JsonObject)System.Text.Json.Nodes.JsonNode.Parse(reference.Manifest.GetProperty("request").GetRawText())!;
+        var plan      = runtime.Encode(request);
+        if (options.TryGet("pixels") is { } pixelsFile)
+        {
+            // Substitute the reference processor's pixels (dump_vision_reference.py's pixel_values.f32) for ours.
+            var bytes  = File.ReadAllBytes(pixelsFile);
+            var pixels = new float[bytes.Length / 4];
+            Buffer.BlockCopy(bytes, 0, pixels, 0, bytes.Length);
+            var mine = plan.Media[0];
+            Console.WriteLine($"pixels vs reference: {Comparison.Of(mine.Pixels, pixels)}");
+            plan.Media[0] = new ImagePatches { Pixels = pixels, GridT = mine.GridT, GridH = mine.GridH, GridW = mine.GridW, PatchSize = mine.PatchSize };
+        }
+
+        if (options.TryGet("dump-inputs") is { } inputsFile)
+        {
+            var (embeddings, positions, delta) = runtime.Model.Prepare(new MultimodalPrompt { Ids = plan.Typed!.Ids, Images = plan.Media });
+            var bytes = new byte[embeddings.Length * 4];
+            Buffer.BlockCopy(embeddings, 0, bytes, 0, bytes.Length);
+            File.WriteAllBytes(inputsFile, bytes);
+            File.WriteAllText(inputsFile + ".positions.json", System.Text.Json.JsonSerializer.Serialize(new { t = positions.T, h = positions.H, w = positions.W, delta }));
+        }
+
+        if (options.TryGet("embeddings") is { } embeddingsFile)
+        {
+            // Run the backbone on given embeddings (e.g. Transformers' post-scatter inputs) with the C# positions.
+            var (_, positions, _) = runtime.Model.Prepare(new MultimodalPrompt { Ids = plan.Typed!.Ids, Images = plan.Media });
+            var bytes = File.ReadAllBytes(embeddingsFile);
+            var given = new float[bytes.Length / 4];
+            Buffer.BlockCopy(bytes, 0, given, 0, bytes.Length);
+            var hiddenStates = runtime.Model.Text.Forward(given, plan.Typed.Ids.Length, positions, runtime.Model.Text.CreateCache());
+            Console.WriteLine($"final hidden from given embeddings: {Comparison.Of(hiddenStates, reference.Read("typed_hidden"))}");
+            return 0;
+        }
+
+        var watch     = Stopwatch.StartNew();
+        var decoded   = runtime.ReadTyped(plan, out var states);
+        Console.WriteLine($"typed forward: {plan.Typed!.Ids.Length} tokens, {plan.Media.Count} image(s), {watch.Elapsed.TotalSeconds:F1} s");
+        if (options.TryGet("dump") is { } dumpFile)
+        {
+            var bytes = new byte[states.Length * 4];
+            Buffer.BlockCopy(states, 0, bytes, 0, bytes.Length);
+            File.WriteAllBytes(dumpFile, bytes);
+        }
+
+        var check = Comparison.Of(states, reference.Read("typed_hidden"));
+        Console.WriteLine($"final hidden    {check}");
+        var mismatches = 0;
+        foreach (var (name, prediction) in decoded)
+        {
+            foreach (var property in reference.Manifest.GetProperty("decoded").GetProperty(name).EnumerateObject())
+            {
+                var same = CompareJson(prediction[property.Name], property.Value, 2e-2);
+                if (!same) mismatches++;
+                if (!same || property.Name is "value" or "confidence" or "p_null")
+                {
+                    Console.WriteLine($"  {(same ? "ok  " : "DIFF")} {name}.{property.Name}: C# {prediction[property.Name]?.ToJsonString() ?? "null"} / ref {property.Value.GetRawText()}");
+                }
+            }
+        }
+
+        var tolerance = double.Parse(options.Get("tolerance", "1e-2"), System.Globalization.CultureInfo.InvariantCulture);
+        var passed = check.RelativeL2 <= tolerance && mismatches == 0;
+        Console.WriteLine($"{(passed ? "PASS" : "FAIL")}: hidden rel-L2 {check.RelativeL2:E2}, {mismatches} decoded mismatches");
+        return passed ? 0 : 1;
     }
 }

@@ -97,7 +97,8 @@ public sealed class ClairicRuntime : IDisposable
         }
 
         var record = RequestExpansion.Expand(state, routed, referenceDate, hasMedia);
-        var media  = images.Select(i => Model.Processor.Process(i)).ToList();
+        // The reference keeps pixel values as bfloat16 in its media payload, so the vision tower sees them rounded.
+        var media  = images.Select(i => Model.Processor.Process(i)).Select(RoundPixels).ToList();
         var mergeUnit = Model.Config.Vision.SpatialMergeSize * Model.Config.Vision.SpatialMergeSize;
 
         // Autoregressive prompts.
@@ -249,8 +250,9 @@ public sealed class ClairicRuntime : IDisposable
         NormalizePrinted(record, predictions, hasMedia);
         var merged = AssembleLists(record, predictions);
         var truncated = names.Where(n => record.Parent(n) is null).Any(n => !predictions[n]["valid"]!.GetValue<bool>());
-        foreach (var (parent, queries) in lists)
+        foreach (var (parent, annotation) in record.Annotations.Where(a => a.Value.QueryFields is not null))
         {
+            var queries = annotation.QueryFields!;
             var used = new List<JsonObject>();
             foreach (var child in queries)
             {
@@ -330,6 +332,13 @@ public sealed class ClairicRuntime : IDisposable
         return response;
     }
 
+    private static ImagePatches RoundPixels(ImagePatches patches)
+    {
+        var pixels = patches.Pixels;
+        for (int i = 0; i < pixels.Length; i++) pixels[i] = BFloat16.Round(pixels[i]);
+        return patches;
+    }
+
     private static JsonObject CopyWith(JsonObject spec, string key, string value)
     {
         var copy = (JsonObject)spec.DeepClone();
@@ -375,13 +384,22 @@ public sealed class ClairicRuntime : IDisposable
     }
 
     /// <summary>The typed head over one forward pass of the typed prompt.</summary>
-    private Dictionary<string, JsonObject> ReadTyped(EncodedRecord item, IReadOnlyList<ImagePatches> images)
+    private Dictionary<string, JsonObject> ReadTyped(EncodedRecord item, IReadOnlyList<ImagePatches> images) => ReadTyped(item, images, out _);
+
+    /// <summary>The typed readout of a plan, with the backbone's final hidden states (for validation).</summary>
+    public Dictionary<string, JsonObject> ReadTyped(Plan plan, out float[] states)
+    {
+        if (plan.Typed is null) throw new InvalidOperationException("The request has no typed fields");
+        return ReadTyped(plan.Typed, plan.Media, out states);
+    }
+
+    private Dictionary<string, JsonObject> ReadTyped(EncodedRecord item, IReadOnlyList<ImagePatches> images, out float[] states)
     {
         var prompt = new MultimodalPrompt { Ids = item.Ids, Images = images };
         var (embeddings, positions, _) = Model.Prepare(prompt);
         var cache  = Model.Text.CreateCache();
         var hidden = Model.Text.Config.HiddenSize;
-        var states = new float[(long)item.Ids.Length * hidden];
+        states = new float[(long)item.Ids.Length * hidden];
         for (int start = 0; start < item.Ids.Length; start += 1024)
         {
             var count  = Math.Min(1024, item.Ids.Length - start);
