@@ -1,0 +1,42 @@
+[
+ {
+  "file": "page_0.png",
+  "rotation": 0,
+  "votes": [
+   171,
+   0,
+   0,
+   0
+  ]
+ },
+ {
+  "file": "page_90.png",
+  "rotation": 0,
+  "votes": [
+   0,
+   171,
+   0,
+   0
+  ]
+ },
+ {
+  "file": "page_180.png",
+  "rotation": 0,
+  "votes": [
+   0,
+   0,
+   171,
+   0
+  ]
+ },
+ {
+  "file": "page_270.png",
+  "rotation": 0,
+  "votes": [
+   0,
+   0,
+   0,
+   171
+  ]
+ }
+]

@@ -524,11 +524,16 @@ public sealed class ClairicRuntime : IDisposable
         if (request["images"] is JsonArray imageNodes)
         {
             if (imageNodes.Count > MaxImages) throw new ArgumentException($"At most {MaxImages} images are accepted");
+            var total = 0L;
             foreach (var node in imageNodes)
             {
                 var (bytes, rotation) = EmbeddedImage.Decode(node);
+                total += bytes.Length;
+                if (total > EmbeddedImage.MaxTotalBytes) throw new ArgumentException("Embedded images exceed 8 MiB combined");
                 var image = RasterImage.Decode(bytes);
-                image = rotation != 0 ? image.Rotate(rotation) : image;
+                image = rotation is { } explicitRotation
+                    ? (explicitRotation != 0 ? image.Rotate(explicitRotation) : image)
+                    : DocumentOrientation.Orient(image);
                 images.Add(Qwen35ImageProcessor.FocusDocument(image));
             }
         }
@@ -550,12 +555,14 @@ public sealed class ClairicRuntime : IDisposable
 /// <summary>Embedded images as the request carries them: a data URI, or <c>{content_type, base64, rotation?}</c>.</summary>
 public static class EmbeddedImage
 {
-    public const int MaxBytes = 4 * 1024 * 1024;
+    public const int MaxBytes      = 4 * 1024 * 1024;
+    public const int MaxTotalBytes = 8 * 1024 * 1024;
 
-    public static (byte[] Bytes, int Rotation) Decode(JsonNode? node)
+    /// <summary>The image bytes and, when the request states one, the clockwise rotation to apply (else null: detect it).</summary>
+    public static (byte[] Bytes, int? Rotation) Decode(JsonNode? node)
     {
         string data;
-        var rotation = 0;
+        int? rotation = null;
         if (node is JsonValue value && value.GetValueKind() == JsonValueKind.String)
         {
             var text  = value.GetValue<string>();
@@ -568,8 +575,8 @@ public static class EmbeddedImage
             data = obj["base64"]?.GetValue<string>() ?? throw new ArgumentException("An image object needs base64");
             if (obj["rotation"] is JsonValue r)
             {
-                rotation = r.GetValue<int>();
-                if (rotation is not (0 or 90 or 180 or 270)) throw new ArgumentException("rotation must be 0, 90, 180 or 270 clockwise degrees");
+                if (r.GetValueKind() != JsonValueKind.Number || !r.TryGetValue<int>(out var degrees) || degrees is not (0 or 90 or 180 or 270)) throw new ArgumentException("rotation must be 0, 90, 180 or 270 clockwise degrees");
+                rotation = degrees;
             }
         }
         else
