@@ -434,8 +434,71 @@ public sealed class Qwen35TextModel
             var scale  = 1f / MathF.Sqrt(dim);
             var group  = heads / kvHeads;
 
+            // Prompt-sized segments: blocked attention through the GEMM kernel (scores and values as matrix products).
+            var blocked = segments.Where(seg => seg.Count >= 16).ToList();
+            foreach (var segment in blocked)
+            {
+                var cache = (AttentionCache)segment.Cache.Layers[layer];
+                var total = cache.Length;
+                var start = past[segment.First];
+                var vt    = new float[(long)kvHeads * dim * total];
+                ParallelFor.Run(kvHeads, h =>
+                {
+                    for (int j = 0; j < total; j++)
+                    {
+                        var row = cache.Values.AsSpan(((long)h * cache.Capacity + j) * dim, dim);
+                        for (int d = 0; d < dim; d++) vt[((long)h * dim + d) * total + j] = row[d];
+                    }
+                });
+
+                const int chunk = 64;
+                var chunks = (segment.Count + chunk - 1) / chunk;
+                unsafe
+                {
+                    fixed (float* qp = q)
+                    fixed (float* kp = cache.Keys)
+                    fixed (float* vp = vt)
+                    fixed (float* op = output)
+                    {
+                        var (qq, kk, vv, oo) = ((nint)qp, (nint)kp, (nint)vp, (nint)op);
+                        var capacity = cache.Capacity;
+                        var first    = segment.First;
+                        ParallelFor.Run(heads * chunks, job =>
+                        {
+                            var h    = job / chunks;
+                            var row0 = job % chunks * chunk;
+                            var rows = Math.Min(chunk, segment.Count - row0);
+                            var kvh  = h / group;
+                            BlockAttention.Compute(
+                                (float*)qq + ((long)(first + row0) * heads + h) * dim, heads * dim, rows,
+                                (float*)kk + (long)kvh * capacity * dim, dim,
+                                (float*)vv + (long)kvh * dim * total, total, total, dim, scale,
+                                i => start + row0 + i + 1,
+                                (float*)oo + ((long)(first + row0) * heads + h) * dim, heads * dim);
+                        });
+                    }
+                }
+            }
+
+            var single = new bool[count];
+            foreach (var segment in segments)
+            {
+                if (segment.Count >= 16) continue;
+                for (int r = 0; r < segment.Count; r++) single[segment.First + r] = true;
+            }
+
             ParallelFor.Run(count * heads, job =>
             {
+                if (!single[job / heads])
+                {
+                    var tg = job / heads;
+                    var hg = job % heads;
+                    var og = output.AsSpan(((long)tg * heads + hg) * dim, dim);
+                    var gg = gate.AsSpan(((long)tg * heads + hg) * dim, dim);
+                    for (int d = 0; d < dim; d++) og[d] *= Kernels.Sigmoid(gg[d]);
+                    return;
+                }
+
                 var t       = job / heads;
                 var h       = job % heads;
                 var cache   = owner[t];
@@ -454,12 +517,7 @@ public sealed class Qwen35TextModel
                 Kernels.Softmax(scores);
                 var o  = output.AsSpan(((long)t * heads + h) * dim, dim);
                 var vs = cache.Values.AsSpan((long)kvh * cache.Capacity * dim);
-                for (int j = 0; j < visible; j++)
-                {
-                    var p = scores[j];
-                    var row = vs.Slice(j * dim, dim);
-                    for (int d = 0; d < dim; d++) o[d] += p * row[d];
-                }
+                for (int j = 0; j < visible; j++) Kernels.AddScaled(o, vs.Slice(j * dim, dim), scores[j]);
 
                 var g = gate.AsSpan(((long)t * heads + h) * dim, dim);
                 for (int d = 0; d < dim; d++) o[d] *= Kernels.Sigmoid(g[d]);

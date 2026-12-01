@@ -1,0 +1,18 @@
+{
+  "state": "Order #A-1042 placed 2026-03-14 at 9:05 AM by Dana Lee. Delivered 2026-03-18 and 2026-03-21. Lines: 3 x Widget at $4.50; 1 x Gadget at $12.00. Shipping: free. Paid in full by card. Previous monthly orders: 41, 45, 43, 47, 49, 46, 48.",
+  "fields": {
+    "customer": {"type": "text", "instructions": "Who placed the order."},
+    "paid": {"type": "boolean", "instructions": "Whether the order is paid."},
+    "payment": {"type": "enum", "enum": ["card", "cash", "transfer"]},
+    "placed": {"type": "datetime", "instructions": "When the order was placed."},
+    "placed_time": {"type": "time"},
+    "deliveries": {"type": "list", "items": "date", "instructions": "Delivery dates, in order."},
+    "quantities": {"type": "list", "items": "number", "instructions": "The quantity of each order line."},
+    "lines": {"type": "list", "items": {"type": "object", "properties": {"item": {"type": "text"}, "price": {"type": "number", "decimals": 2}}}, "instructions": "Each order line."},
+    "order_total": {"type": "compute", "instructions": "Total of all order lines, quantity times price."},
+    "delivery_span": {"type": "duration", "unit": "days", "instructions": "Days from order to the last delivery."},
+    "next_month": {"type": "estimate", "min": 0, "max": 100, "instructions": "Orders next month."},
+    "next_quarter": {"type": "forecast", "min": 0, "max": 100, "horizon": 3, "interval": "month", "instructions": "Monthly orders."}
+  },
+  "options": {"include_quantiles": false}
+}

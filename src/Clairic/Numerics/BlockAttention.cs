@@ -13,6 +13,13 @@ internal static unsafe class BlockAttention
     /// query i may see keys [0, <paramref name="visible"/>(i)). Writes [nq, d] into <paramref name="output"/>.
     /// </summary>
     public static void Compute(float* q, int nq, float* k, float* vt, int nk, int d, float scale, Func<int, int> visible, float* output, int outputStride)
+        => Compute(q, d, nq, k, d, vt, nk, nk, d, scale, visible, output, outputStride);
+
+    /// <summary>
+    /// As above with explicit strides: query rows <paramref name="qStride"/> apart, key rows <paramref name="kStride"/>
+    /// apart, and the transposed values' rows (one per dimension) <paramref name="vtStride"/> apart.
+    /// </summary>
+    public static void Compute(float* q, int qStride, int nq, float* k, int kStride, float* vt, int vtStride, int nk, int d, float scale, Func<int, int> visible, float* output, int outputStride)
     {
         var scores = new float[QueryBlock * nk];
         fixed (float* s = scores)
@@ -21,7 +28,7 @@ internal static unsafe class BlockAttention
             {
                 var rows = Math.Min(QueryBlock, nq - first);
                 var keys = visible(first + rows - 1);
-                Gemm.Multiply(q + (long)first * d, rows, k, keys, d, s, nk);
+                Gemm.MultiplyStrided(q + (long)first * qStride, rows, qStride, k, keys, kStride, d, s, nk);
                 for (int r = 0; r < rows; r++)
                 {
                     var row  = new Span<float>(s + (long)r * nk, keys);
@@ -31,7 +38,7 @@ internal static unsafe class BlockAttention
                 }
 
                 // out[rows, d] = P[rows, keys] · V[keys, d] = P · (Vᵀ)ᵀ
-                Gemm.MultiplyStrided(s, rows, nk, vt, d, nk, keys, output + (long)first * outputStride, outputStride);
+                Gemm.MultiplyStrided(s, rows, nk, vt, d, vtStride, keys, output + (long)first * outputStride, outputStride);
             }
         }
     }

@@ -21,6 +21,23 @@ public static class Kernels
         for (; i < destination.Length; i++) destination[i] += value[i];
     }
 
+    /// <summary>destination += factor · value.</summary>
+    public static void AddScaled(Span<float> destination, ReadOnlySpan<float> value, float factor)
+    {
+        if (value.Length != destination.Length) throw new ArgumentException("Length mismatch");
+        int i = 0;
+        if (Vector256.IsHardwareAccelerated)
+        {
+            var f = Vector256.Create(factor);
+            for (; i + 8 <= destination.Length; i += 8)
+            {
+                Vector256.FusedMultiplyAdd(Vector256.Create(value.Slice(i, 8)), f, Vector256.Create(destination.Slice(i, 8))).CopyTo(destination.Slice(i, 8));
+            }
+        }
+
+        for (; i < destination.Length; i++) destination[i] += factor * value[i];
+    }
+
     public static void MultiplyInPlace(Span<float> destination, ReadOnlySpan<float> value)
     {
         if (value.Length != destination.Length) throw new ArgumentException("Length mismatch");
