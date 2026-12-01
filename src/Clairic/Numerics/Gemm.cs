@@ -13,21 +13,25 @@ internal static unsafe class Gemm
 
     /// <summary>Y block for X rows [0, m) against W rows [0, n) where W is an f32 tile; Y has row stride ldy.</summary>
     public static void Multiply(float* x, int m, float* w, int n, int k, float* y, int ldy)
+        => MultiplyStrided(x, m, k, w, n, k, k, y, ldy);
+
+    /// <summary>Y[i, j] = Σ_p X[i·ldx + p] · W[j·ldw + p] for p &lt; k.</summary>
+    public static void MultiplyStrided(float* x, int m, int ldx, float* w, int n, int ldw, int k, float* y, int ldy)
     {
         int i = 0;
         for (; i + 4 <= m; i += 4)
         {
             int j = 0;
-            for (; j + 4 <= n; j += 4) Kernel4x4(x + (long)i * k, w + (long)j * k, k, y + (long)i * ldy + j, ldy);
+            for (; j + 4 <= n; j += 4) Kernel4x4(x + (long)i * ldx, ldx, w + (long)j * ldw, ldw, k, y + (long)i * ldy + j, ldy);
             for (; j < n; j++)
             {
-                for (int r = 0; r < 4; r++) y[(long)(i + r) * ldy + j] = Dot(x + (long)(i + r) * k, w + (long)j * k, k);
+                for (int r = 0; r < 4; r++) y[(long)(i + r) * ldy + j] = Dot(x + (long)(i + r) * ldx, w + (long)j * ldw, k);
             }
         }
 
         for (; i < m; i++)
         {
-            for (int j = 0; j < n; j++) y[(long)i * ldy + j] = Dot(x + (long)i * k, w + (long)j * k, k);
+            for (int j = 0; j < n; j++) y[(long)i * ldy + j] = Dot(x + (long)i * ldx, w + (long)j * ldw, k);
         }
     }
 
@@ -54,16 +58,16 @@ internal static unsafe class Gemm
         return sum;
     }
 
-    private static void Kernel4x4(float* x, float* w, int k, float* y, int ldy)
+    private static void Kernel4x4(float* x, int ldx, float* w, int ldw, int k, float* y, int ldy)
     {
         var x0 = x;
-        var x1 = x + k;
-        var x2 = x + 2L * k;
-        var x3 = x + 3L * k;
+        var x1 = x + ldx;
+        var x2 = x + 2L * ldx;
+        var x3 = x + 3L * ldx;
         var w0 = w;
-        var w1 = w + k;
-        var w2 = w + 2L * k;
-        var w3 = w + 3L * k;
+        var w1 = w + ldw;
+        var w2 = w + 2L * ldw;
+        var w3 = w + 3L * ldw;
 
         int p = 0;
         float s00 = 0, s01 = 0, s02 = 0, s03 = 0, s10 = 0, s11 = 0, s12 = 0, s13 = 0;
