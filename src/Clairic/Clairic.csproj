@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Clairic</RootNamespace>
+    <IsPackable>true</IsPackable>
+    <PackageId>Clairic</PackageId>
+    <Description>Pure C# inference for Cloudflare's Clairic Flash structured-extraction model.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Clairic.Tests" />
+    <InternalsVisibleTo Include="clairic-cli" />
+  </ItemGroup>
+</Project>

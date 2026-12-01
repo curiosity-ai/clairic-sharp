@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Clairic/Clairic.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/Clairic.Cli/Clairic.Cli.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Clairic.Tests/Clairic.Tests.csproj" />
+  </Folder>
+</Solution>
