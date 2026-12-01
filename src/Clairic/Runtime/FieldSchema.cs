@@ -397,7 +397,7 @@ public static class PythonRepr
         JsonValue v when v.GetValueKind() == System.Text.Json.JsonValueKind.String => Str(v.GetValue<string>()),
         JsonValue v when v.GetValueKind() == System.Text.Json.JsonValueKind.True   => "True",
         JsonValue v when v.GetValueKind() == System.Text.Json.JsonValueKind.False  => "False",
-        JsonValue v => v.ToJsonString(),
+        _ => node.ToJsonString(),
     };
 
     public static string Str(string value)

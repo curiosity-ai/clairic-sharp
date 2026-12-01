@@ -6,6 +6,8 @@
 
 using System.IO.Compression;
 
+#nullable disable
+
 namespace Clairic.Imaging;
 
 /// <summary>

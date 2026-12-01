@@ -423,11 +423,11 @@ public sealed class ClairicHead
         var months = new float[n * 12];
         var signs  = new float[n * 2];
         var unit   = new float[_hidden];
+        Span<float> digitPrior = stackalloc float[10];
         for (int i = 0; i < n; i++)
         {
             raw.AsSpan(i * _hidden, _hidden).CopyTo(unit);
             Normalize(unit);
-            Span<float> digitPrior = stackalloc float[10];
             for (int c = 0; c < 10; c++) digitPrior[c] = Kernels.Dot(unit, _digitUnit.AsSpan(c * _hidden, _hidden));
             for (int s = 0; s < DigitSlots; s++)
             {
