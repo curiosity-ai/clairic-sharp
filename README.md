@@ -11,7 +11,7 @@ Every stage is validated against the reference implementation, layer by layer (s
 
 ```
 clairic-cli download --dir ~/models/clairic-flash          # 19 GB, resumable, SHA-256 verified
-clairic-cli quantize --model ~/models/clairic-flash --format q8_0   # optional: 9.5 GB
+clairic-cli quantize --model ~/models/clairic-flash --format q8_0   # optional: 9.5 GB (q4_0: 7.2 GB)
 clairic-cli predict  --model ~/models/clairic-flash --format q8_0 samples/invoice.json
 ```
 
@@ -70,11 +70,11 @@ The lower layers are usable on their own: `Qwen35Model` (text backbone + vision 
 |---|---|---|
 | Downloader | `IO/ModelDownloader.cs` | Lists the pinned commit's files, resumes `.partial` downloads with range requests, retries, verifies the hub's SHA-256 for every LFS file. `HF_TOKEN` / `HF_ENDPOINT` honoured. |
 | Weights | `IO/SafeTensors.cs`, `IO/WeightStore.cs` | Memory-mapped safetensors read in place; bf16 checkpoint or a Clairic quantized file. |
-| Quantization | `Numerics/QuantizedMatrix.cs`, `IO/WeightStore.cs` (`WeightQuantizer`) | ggml-layout `Q8_0` (34 B / 32 weights) and `Q4_0` (18 B / 32 weights). Every 2-D backbone, vision and LM-head weight is quantized; norms, biases, the conv kernels, the position table and the head stay in full precision. Stored as a regular safetensors file (`U8` tensors + per-tensor metadata). |
+| Quantization | `Numerics/QuantizedMatrix.cs`, `IO/WeightStore.cs` (`WeightQuantizer`) | ggml-layout `Q8_0` (34 B / 32 weights) and `Q4_0` (18 B / 32 weights, least-squares block scales). `q8_0` quantizes every 2-D backbone, vision and LM-head weight; `q4_0` puts the MLP projections (~60% of the parameters) in 4 bits and keeps the rest in 8 (`--uniform` for all 4-bit). Norms, biases, conv kernels, the position table and the head stay in full precision. Stored as a regular safetensors file (`U8` tensors + per-tensor format metadata). |
 | Kernels | `Numerics/Gemm.cs`, `WeightMatrix.cs`, `Kernels.cs` | fp32 compute throughout. Prompt-sized products dequantize 16-row weight tiles and run a 4×4 AVX-512/AVX2 FMA micro-kernel; single tokens dot directly against bf16/Q8/Q4 rows. |
 | Tokenizer | `Text/QwenTokenizer.cs` | Byte-level BPE from `tokenizer.json`; the Qwen pre-tokenizer pattern implemented over code points; NFC with offset alignment; added tokens (`split_special_tokens` supported); UTF-16 offsets. |
 | Text backbone | `Models/Qwen35TextModel.cs` | 24 Gated DeltaNet layers (causal depthwise conv, gated delta rule run recurrently with per-head state) and 8 gated attention layers (q/k RMSNorm, partial interleaved M-RoPE, GQA, sigmoid output gate). KV and recurrent caches; chunked prefill; batched decoding across sequences. |
-| Vision | `Models/Qwen35VisionModel.cs`, `Qwen35ImageProcessor.cs`, `Imaging/` | PNG/JPEG decoding (stb-derived, EXIF orientation), transparency composited onto white as PIL does, Pillow-compatible antialiased bicubic resize, smart-resize to the 1.6 MP budget, 27 ViT blocks with 2-D RoPE, 2×2 patch merger. |
+| Vision | `Models/Qwen35VisionModel.cs`, `Qwen35ImageProcessor.cs`, `Imaging/` | PNG/JPEG decoding (stb-derived, EXIF orientation), transparency composited onto white as PIL does, sparse-page focusing, smart-resize to the 1.6 MP budget with torchvision's fixed-point antialiased bicubic (bit-exact), pixels rounded to bf16 as the reference's media payload stores them, 27 ViT blocks with 2-D RoPE, 2×2 patch merger. Image features are computed once per request. |
 | Multimodal | `Models/Qwen35Model.cs` | Image features scattered over `<|image_pad|>` tokens; `get_rope_index` 3-D positions. |
 | Clair head | `Head/ClairicHead.cs`, `Head/HeadDecoder.cs` | The lexical readout: two-layer routing decoder, null/span/copy pointers, sign-exponent-digit numbers with digit groups, years/months/days, times, estimate bins with the lexical mixture and quantiles, number/date lists. |
 | Constrained decoding | `Generation/` | Grammars compile to byte NFAs, determinized lazily; a vocabulary trie walk yields each step's exact token mask, so confidences and `p_null` are the masked distribution's, as with the reference's xgrammar. |
@@ -91,19 +91,23 @@ compare against them. Results on this repository's references (fp32 compute, bf1
 | Text backbone, each of 32 layers fed the reference input | rel-L2 1.8e-7 – 3.3e-7 per layer |
 | Text backbone chained, final norm / last-token logits | rel-L2 1.1e-6 / 1.5e-6, same argmax |
 | Cached decode, batched decode vs one prefill | ≤ 1.2e-6 |
-| Image preprocessing (pixel values vs Transformers' processor) | within 1/255 (rel-L2 1.0e-4), same grid |
+| Image preprocessing (pixel values vs Transformers' processor) | identical (≤ 1.2e-7), same grid |
 | Vision tower, each of 27 blocks isolated / chained / merged tokens | ≤ 4.2e-7 / 3.5e-6 / 1.0e-5 |
 | Clair head outputs on reference hidden states (13 tensors) | rel-L2 ≤ 8.9e-7; decoded answers identical |
 | AR prompts and typed prompt (text request, 54 + 1; image request, 2 + 1) | token-identical to `clairic_runtime` |
+| Image request end to end: PNG bytes → vision → feature scatter → 3-D RoPE → backbone → head → answer | final hidden rel-L2 3.8e-5; date, confidence (0.88203 vs 0.88203) and p_null identical |
 | Grammar masks vs xgrammar (106 steps over substring, literal and JSON-schema grammars) | identical |
 | Q8_0 weights: final norm / last-token logits vs the fp32 reference | rel-L2 1.2e-2 / 2.2e-2, cosine 0.9999, same argmax |
+| Q4_0 weights (mixed): final norm / last-token logits | rel-L2 1.5e-1 / 2.1e-1 (uniform 4-bit: 2.1e-1 / 3.2e-1) |
+| Sample invoice, Q8_0 vs Q4_0 answers | identical values; confidences within 0.005 |
 
 ## Performance
 
-On 4 cores of a Xeon (AVX-512), Q8_0 weights, the sample invoice request (6 generated fields, 1 typed field,
-1,244 prompt tokens) takes about 95 s: prompt processing runs at ~190 GFLOPS (~10 tokens/s for the 9B model),
-batched decoding at ~1 step/s for all active fields together. bf16 weights (19 GB) need that much free RAM for the
-page cache; with less, use Q8_0 (9.5 GB) or Q4_0 (5.5 GB).
+On 4 cores of a Xeon (AVX-512): matrix products run at 175–197 GFLOPS for prompt-sized inputs (about 70% of
+the cores' FMA peak, ~10 prompt tokens/s for the 9B backbone) and at memory bandwidth for single tokens. The sample
+invoice request (4 generated fields + list items, 1 typed field, 1,244 prompt tokens) takes about 95 s on Q8_0; the
+receipt image request about 2 minutes. bf16 weights (19 GB) need that much free RAM for the page cache; with less,
+use Q8_0 (9.5 GB) or Q4_0 (7.2 GB). `clairic-cli bench` measures the kernels.
 
 ## What is not ported
 
@@ -117,7 +121,7 @@ C# runtime answers these requests with the core pipeline instead):
 - Image-specific supplementary views: identifier spelling and focus views, party-name views, table/ragged/financial
   row binding, purchase-order detail views, PDF number focus.
 - Text supplements: table-row source binding (`table_rows`), source-date supplements, receipt-total completion,
-  row-omission repair, payment-row printed numbers, list items as answer slots beyond the typed head.
+  row-omission repair, payment-row printed numbers.
 - WebP images (PNG and JPEG are decoded).
 - The 27B sibling (`Clairic27BModel`).
 

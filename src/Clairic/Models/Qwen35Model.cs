@@ -20,6 +20,7 @@ public sealed class Qwen35Model : IDisposable
     private readonly WeightStore        _weights;
     private          Qwen35VisionModel? _vision;
     private readonly Lock               _visionLock = new();
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<ImagePatches, float[]> _features = new();
 
     public Qwen35Model(string directory, WeightFormat? format = null)
     {
@@ -49,13 +50,16 @@ public sealed class Qwen35Model : IDisposable
         }
     }
 
+    /// <summary>An image's LLM tokens from the vision tower, computed once per <see cref="ImagePatches"/> instance.</summary>
+    public float[] ImageFeatures(ImagePatches image) => _features.GetValue(image, patches => Vision.Encode(patches));
+
     /// <summary>Embeddings and rotary positions of a prompt, with image features in place of the image tokens.</summary>
     public (float[] Embeddings, PositionIds Positions, int RopeDelta) Prepare(MultimodalPrompt prompt, IReadOnlyList<float[]>? imageFeatures = null)
     {
         var embeddings = Text.Embed(prompt.Ids);
         if (prompt.Images.Count == 0) return (embeddings, PositionIds.Sequential(0, prompt.Ids.Length), 0);
 
-        var features = imageFeatures ?? prompt.Images.Select(image => Vision.Encode(image)).ToList();
+        var features = imageFeatures ?? prompt.Images.Select(ImageFeatures).ToList();
         var hidden   = Config.Text.HiddenSize;
         int image = 0, row = 0;
         for (int i = 0; i < prompt.Ids.Length; i++)

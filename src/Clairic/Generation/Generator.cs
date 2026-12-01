@@ -68,7 +68,7 @@ public sealed class Generator
             if (images.Count > 0 && !features.ContainsKey(images))
             {
                 Log?.Invoke($"encoding {images.Count} image(s)");
-                features[images] = images.Select(image => _model.Vision.Encode(image)).ToList();
+                features[images] = images.Select(_model.ImageFeatures).ToList();
             }
 
             for (int first = 0; first < members.Count; first += MaxBatch)

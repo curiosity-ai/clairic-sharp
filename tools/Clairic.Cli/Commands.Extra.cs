@@ -16,6 +16,7 @@ internal static partial class Commands
         "predict"         => Predict(options),
         "validate-grammar" => ValidateGrammar(options),
         "validate-typed"  => ValidateTyped(options),
+        "bench"           => Bench(options),
         _               => UnknownCommand(command),
     };
 
@@ -461,5 +462,38 @@ internal static partial class Commands
         var passed = check.RelativeL2 <= tolerance && mismatches == 0;
         Console.WriteLine($"{(passed ? "PASS" : "FAIL")}: hidden rel-L2 {check.RelativeL2:E2}, {mismatches} decoded mismatches");
         return passed ? 0 : 1;
+    }
+
+    /// <summary>Matrix-product throughput for each weight format at the backbone's MLP shape.</summary>
+    private static int Bench(Options options)
+    {
+        int n = options.GetInt("n", 12288), k = options.GetInt("k", 4096);
+        var random = new Random(1);
+        var w = new float[(long)n * k];
+        for (long i = 0; i < w.Length; i++) w[i] = (float)(random.NextDouble() - 0.5);
+        var matrices = new List<WeightMatrix> { new F32Matrix(w, n, k) };
+        var bf16 = w.Select(BFloat16.FromSingle).ToArray();
+        var handle = System.Runtime.InteropServices.GCHandle.Alloc(bf16, System.Runtime.InteropServices.GCHandleType.Pinned);
+        unsafe { matrices.Add(new BF16Matrix((ushort*)handle.AddrOfPinnedObject(), n, k)); }
+        matrices.Add(new QuantizedMatrix(WeightFormat.Q8_0, QuantizedMatrix.Quantize(WeightFormat.Q8_0, w, n, k), n, k));
+        matrices.Add(new QuantizedMatrix(WeightFormat.Q4_0, QuantizedMatrix.Quantize(WeightFormat.Q4_0, w, n, k), n, k));
+        foreach (var m in new[] { 1, 4, 64, 256 })
+        {
+            var x = new float[m * k];
+            for (int i = 0; i < x.Length; i++) x[i] = (float)(random.NextDouble() - 0.5);
+            var y = new float[m * n];
+            foreach (var matrix in matrices)
+            {
+                matrix.MatMul(x, m, y);
+                var watch = Stopwatch.StartNew();
+                var runs  = 0;
+                while (watch.ElapsedMilliseconds < 1000) { matrix.MatMul(x, m, y); runs++; }
+                var seconds = watch.Elapsed.TotalSeconds / runs;
+                Console.WriteLine($"m={m,4} {matrix.Format,-5} {seconds * 1000,8:F2} ms  {2.0 * m * n * k / seconds / 1e9,7:F1} GFLOP/s  {matrix.ByteSize / seconds / 1e9,6:F1} GB/s weights");
+            }
+        }
+
+        handle.Free();
+        return 0;
     }
 }

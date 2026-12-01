@@ -205,6 +205,21 @@ public sealed unsafe class QuantizedMatrix : WeightMatrix
     {
         var d = (float)*(Half*)block;
         var q = block + 2;
+        if (Avx2.IsSupported)
+        {
+            var mask  = Vector128.Create((byte)0x0F);
+            var eight = Vector128.Create((sbyte)8);
+            var raw   = Vector128.Load(q);
+            var low   = (raw & mask).AsSByte() - eight;
+            var high  = (Vector128.ShiftRightLogical(raw, 4) & mask).AsSByte() - eight;
+            var scale = Vector256.Create(d);
+            Vector256.Store(Vector256.ConvertToSingle(Avx2.ConvertToVector256Int32(low)) * scale, destination);
+            Vector256.Store(Vector256.ConvertToSingle(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(low, 8))) * scale, destination + 8);
+            Vector256.Store(Vector256.ConvertToSingle(Avx2.ConvertToVector256Int32(high)) * scale, destination + 16);
+            Vector256.Store(Vector256.ConvertToSingle(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(high, 8))) * scale, destination + 24);
+            return;
+        }
+
         for (int i = 0; i < BlockSize / 2; i++)
         {
             destination[i]      = d * ((q[i] & 0x0F) - 8);
