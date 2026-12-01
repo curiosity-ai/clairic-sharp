@@ -90,6 +90,22 @@ internal static partial class Commands
 
             var cacheCheck = Comparison.Of(last, final.AsSpan((count - 1) * config.Text.HiddenSize, config.Text.HiddenSize));
             Console.WriteLine($"cached decode   {cacheCheck}");
+
+            // Two sequences decoded together (one batched step) must each match decoding alone.
+            var hiddenSize = config.Text.HiddenSize;
+            var a = text.CreateCache();
+            var b = text.CreateCache();
+            text.Forward(embeddings[..((count - 1) * hiddenSize)], count - 1, PositionIds.Sequential(0, count - 1), a);
+            text.Forward(embeddings[..((count - 2) * hiddenSize)], count - 2, PositionIds.Sequential(0, count - 2), b);
+            var pair = new float[2 * hiddenSize];
+            embeddings.AsSpan((count - 1) * hiddenSize, hiddenSize).CopyTo(pair);
+            embeddings.AsSpan((count - 2) * hiddenSize, hiddenSize).CopyTo(pair.AsSpan(hiddenSize));
+            var batched = text.ForwardBatch(pair, new PositionIds([count - 1, count - 2], [count - 1, count - 2], [count - 1, count - 2]), [a, b]);
+            var batchCheckA = Comparison.Of(batched.AsSpan(0, hiddenSize), final.AsSpan((count - 1) * hiddenSize, hiddenSize));
+            var batchCheckB = Comparison.Of(batched.AsSpan(hiddenSize, hiddenSize), final.AsSpan((count - 2) * hiddenSize, hiddenSize));
+            Console.WriteLine($"batched decode  {batchCheckA}");
+            Console.WriteLine($"                {batchCheckB}");
+            worst = Math.Max(worst, Math.Max(batchCheckA.RelativeL2, batchCheckB.RelativeL2));
             worst = Math.Max(worst, Math.Max(finalCheck.RelativeL2, cacheCheck.RelativeL2));
         }
 
