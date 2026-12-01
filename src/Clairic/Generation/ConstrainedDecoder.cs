@@ -4,8 +4,9 @@ namespace Clairic.Generation;
 
 /// <summary>
 /// The tokenizer's vocabulary as a byte trie, so the tokens a grammar state allows are found by one walk that
-/// prunes every branch the automaton rejects. Added tokens (chat markers and the like) are not in the trie: under a
-/// grammar only the stop token may follow, and only once the grammar is complete.
+/// prunes every branch the automaton rejects. As in xgrammar, added tokens (chat markers and the like) are matched by
+/// their text like any other token; only the stop token is left out, since it is allowed exactly when the grammar is
+/// complete.
 /// </summary>
 public sealed class TokenTrie
 {
@@ -14,14 +15,14 @@ public sealed class TokenTrie
     private readonly byte[] _label;
     private readonly int[]  _token;
 
-    public TokenTrie(QwenTokenizer tokenizer)
+    public TokenTrie(QwenTokenizer tokenizer, int stopToken)
     {
         var children = new List<Dictionary<byte, int>> { new() };
         var tokens   = new List<int> { -1 };
         var labels   = new List<byte> { 0 };
         for (int id = 0; id < tokenizer.VocabularySize; id++)
         {
-            if (tokenizer.IsAddedToken(id) || tokenizer.IdToToken(id) is null) continue;
+            if (id == stopToken || tokenizer.IdToToken(id) is null) continue;
             var node = 0;
             foreach (var b in tokenizer.TokenBytes(id))
             {

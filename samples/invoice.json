@@ -1,0 +1,9 @@
+{
+  "state": "Invoice from Northwind Supply. Issued 2026-09-02. Items: Pens; Paper. Total: $1080.00.",
+  "fields": {
+    "vendor": {"type": "text", "instructions": "The invoice vendor."},
+    "total": {"type": "number", "decimals": 2},
+    "issued": {"type": "date"},
+    "items": {"type": "list", "items": "text", "instructions": "The purchased item names, in order."}
+  }
+}

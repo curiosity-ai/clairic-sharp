@@ -34,7 +34,7 @@ public sealed class ClairicRuntime : IDisposable
         Head      = new ClairicHead(directory);
         Eos       = Tokenizer.TokenToId(ArPrompts.Eos);
         NullToken = Tokenizer.TokenToId("null");
-        _trie     = new TokenTrie(Tokenizer);
+        _trie     = new TokenTrie(Tokenizer, Eos);
         Generator = new Generator(Model, _trie, Eos);
         if (Tokenizer.Encode("null") is not [var single] || single != NullToken) throw new InvalidDataException("null must be one token for confidence scoring");
     }

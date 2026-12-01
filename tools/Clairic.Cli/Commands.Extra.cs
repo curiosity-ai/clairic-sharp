@@ -14,6 +14,7 @@ internal static partial class Commands
         "validate-head"   => ValidateHead(options),
         "validate-prompts" => ValidatePrompts(options),
         "predict"         => Predict(options),
+        "validate-grammar" => ValidateGrammar(options),
         _               => UnknownCommand(command),
     };
 
@@ -312,5 +313,61 @@ internal static partial class Commands
         var text = Clairic.Runtime.PyJson.Dumps(response);
         Console.WriteLine(options.Has("compact") ? text : System.Text.Json.Nodes.JsonNode.Parse(text)!.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
         return 0;
+    }
+
+    /// <summary>Compares the C# grammar masks with xgrammar's (validation/dump_grammar_reference.py), token by token.</summary>
+    private static int ValidateGrammar(Options options)
+    {
+        var model     = options.Require("model");
+        var tokenizer = Clairic.Text.QwenTokenizer.FromFile(Path.Combine(model, "tokenizer.json"));
+        var eos       = tokenizer.TokenToId("<|im_end|>");
+        var trie      = new Clairic.Generation.TokenTrie(tokenizer, eos);
+        using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(options.Require("cases")));
+        var failures = 0;
+        var steps    = 0;
+        foreach (var testCase in document.RootElement.EnumerateArray())
+        {
+            var kind = testCase.GetProperty("kind").GetString();
+            var grammar = kind switch
+            {
+                "substring" => Clairic.Generation.Grammars.Substring(
+                    testCase.GetProperty("source").GetString()!,
+                    testCase.GetProperty("nullable").GetBoolean(),
+                    testCase.GetProperty("normalized").ValueKind == System.Text.Json.JsonValueKind.String ? testCase.GetProperty("normalized").GetString() : null),
+                "literals" => Clairic.Generation.Grammars.Literals(testCase.GetProperty("literals").EnumerateArray().Select(l => l.GetString()!)),
+                _ => Clairic.Generation.Grammars.JsonSchema(System.Text.Json.Nodes.JsonNode.Parse(testCase.GetProperty("schema").GetRawText())!),
+            };
+
+            foreach (var walk in testCase.GetProperty("walks").EnumerateArray())
+            {
+                var state  = grammar.Initial;
+                var tokens = walk.GetProperty("tokens").EnumerateArray().Select(t => t.GetInt32()).ToArray();
+                var masks  = walk.GetProperty("masks").EnumerateArray().Select(m => Convert.FromBase64String(m.GetString()!)).ToArray();
+                for (int step = 0; step < tokens.Length; step++)
+                {
+                    var allowed = new HashSet<int>();
+                    var next    = new Dictionary<int, int>();
+                    trie.Walk(grammar, state, (token, to) => { allowed.Add(token); next[token] = to; });
+                    if (grammar.IsAccepting(state)) allowed.Add(eos);
+                    var expected = new HashSet<int>();
+                    for (int id = 0; id < masks[step].Length * 8; id++) if ((masks[step][id >> 3] & (1 << (id & 7))) != 0) expected.Add(id);
+                    var missing = expected.Except(allowed).ToList();
+                    var extra   = allowed.Except(expected).ToList();
+                    steps++;
+                    if (missing.Count > 0 || extra.Count > 0)
+                    {
+                        failures++;
+                        string Show(IEnumerable<int> ids) => string.Join(" ", ids.Take(8).Select(i => System.Text.Json.JsonSerializer.Serialize(tokenizer.IdToToken(i) ?? $"#{i}")));
+                        Console.WriteLine($"  {kind} '{walk.GetProperty("path").GetString()}' step {step}: {allowed.Count} vs {expected.Count} allowed; xgrammar only: {missing.Count} [{Show(missing)}]; C# only: {extra.Count} [{Show(extra)}]");
+                    }
+
+                    if (tokens[step] == eos) break;
+                    state = next.TryGetValue(tokens[step], out var to) ? to : Clairic.Generation.ByteAutomaton.Dead;
+                }
+            }
+        }
+
+        Console.WriteLine($"{(failures == 0 ? "PASS" : "FAIL")}: {steps - failures} of {steps} token masks identical to xgrammar");
+        return failures == 0 ? 0 : 1;
     }
 }

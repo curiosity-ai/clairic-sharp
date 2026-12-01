@@ -71,6 +71,22 @@ public sealed class QwenTokenizer
             added.Add((token.GetProperty("content").GetString()!, token.GetProperty("id").GetInt32(), token.GetProperty("special").GetBoolean()));
         }
 
+        // transformers also registers the added tokens tokenizer_config.json declares (Qwen3.5's audio/tts markers).
+        var config = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path))!, "tokenizer_config.json");
+        if (File.Exists(config))
+        {
+            using var configDocument = JsonDocument.Parse(File.ReadAllBytes(config));
+            if (configDocument.RootElement.TryGetProperty("added_tokens_decoder", out var decoder))
+            {
+                foreach (var entry in decoder.EnumerateObject())
+                {
+                    var id = int.Parse(entry.Name, System.Globalization.CultureInfo.InvariantCulture);
+                    if (added.Any(a => a.Item2 == id) || vocab.ContainsValue(id)) continue;
+                    added.Add((entry.Value.GetProperty("content").GetString()!, id, entry.Value.TryGetProperty("special", out var special) && special.GetBoolean()));
+                }
+            }
+        }
+
         return new QwenTokenizer(vocab, merges, added);
     }
 

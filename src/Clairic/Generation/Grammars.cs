@@ -94,7 +94,7 @@ public static class Grammars
         _ => char.ConvertFromUtf32(codePoint),
     };
 
-    private static Fragment Whitespace(AutomatonBuilder b) => b.Star(b.Ranges((0x20, 0x20), (0x0A, 0x0A), (0x09, 0x09)));
+    private static Fragment Whitespace(AutomatonBuilder b) => b.Star(b.Ranges((0x20, 0x20), (0x0A, 0x0A), (0x09, 0x09), (0x0D, 0x0D)));
 
     private static Fragment Value(AutomatonBuilder b, JsonNode? schema)
     {
